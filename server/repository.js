@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { db, withTransaction } from './db.js'
+import { getOne, query, withTransaction } from './db.js'
 
 export class ApiError extends Error {
   constructor(status, code, message, details) {
@@ -29,13 +29,13 @@ function productFromRow(row) {
     name: row.name,
     shortName: row.short_name,
     description: row.description,
-    price: row.price,
+    price: Number(row.price),
     category: row.category,
     image: row.image,
     badge: row.badge ?? undefined,
-    rating: row.rating,
-    stock: row.stock,
-    minimumStock: row.minimum_stock,
+    rating: Number(row.rating),
+    stock: Number(row.stock),
+    minimumStock: Number(row.minimum_stock),
     sku: row.sku,
     calories: row.calories ?? undefined,
     active: bool(row.active),
@@ -44,7 +44,7 @@ function productFromRow(row) {
   }
 }
 
-export function listProducts({ category, query, includeInactive = false } = {}) {
+export async function listProducts({ category, query: search, includeInactive = false } = {}) {
   const conditions = []
   const parameters = []
 
@@ -53,21 +53,20 @@ export function listProducts({ category, query, includeInactive = false } = {}) 
     conditions.push('category = ?')
     parameters.push(category)
   }
-  if (query) {
+  if (search) {
     conditions.push('(LOWER(name) LIKE ? OR LOWER(short_name) LIKE ?)')
-    const value = `%${String(query).toLowerCase()}%`
+    const value = `%${String(search).toLowerCase()}%`
     parameters.push(value, value)
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
-  return db
-    .prepare(`SELECT * FROM products ${where} ORDER BY category, name`)
-    .all(...parameters)
-    .map(productFromRow)
+  const rows = await query(`SELECT * FROM products ${where} ORDER BY category, name`, parameters)
+  return rows.map(productFromRow)
 }
 
-export function getProduct(id) {
-  return productFromRow(db.prepare('SELECT * FROM products WHERE id = ?').get(id))
+export async function getProduct(id) {
+  const row = await getOne('SELECT * FROM products WHERE id = ?', [id])
+  return productFromRow(row)
 }
 
 const productCategories = new Set(['Kopi Susu', 'Espresso', 'Non Kopi', 'Pastry'])
@@ -103,11 +102,7 @@ function validatedProduct(input) {
     throw new ApiError(400, 'INVALID_PRODUCT_STOCK', 'Stok produk tidak valid.')
   }
   if (!Number.isInteger(minimumStock) || minimumStock < 0 || minimumStock > 1_000_000) {
-    throw new ApiError(
-      400,
-      'INVALID_MINIMUM_STOCK',
-      'Batas minimum stok tidak valid.',
-    )
+    throw new ApiError(400, 'INVALID_MINIMUM_STOCK', 'Batas minimum stok tidak valid.')
   }
   if (!Number.isFinite(rating) || rating < 0 || rating > 5) {
     throw new ApiError(400, 'INVALID_PRODUCT_RATING', 'Rating produk tidak valid.')
@@ -139,7 +134,7 @@ function validatedProduct(input) {
   }
 }
 
-export function createProduct(input) {
+export async function createProduct(input) {
   const now = new Date().toISOString()
   const product = validatedProduct(input)
   const id = String(
@@ -153,36 +148,37 @@ export function createProduct(input) {
   if (!id || id.length > 100) {
     throw new ApiError(400, 'INVALID_PRODUCT_ID', 'ID produk tidak valid.')
   }
-  if (getProduct(id)) {
+  if (await getProduct(id)) {
     throw new ApiError(409, 'PRODUCT_EXISTS', 'Produk dengan ID tersebut sudah ada.')
   }
 
   try {
-    db.prepare(`
-      INSERT INTO products (
+    await query(
+      `INSERT INTO products (
         id, name, short_name, description, price, category, image, badge, rating,
         stock, minimum_stock, sku, calories, active, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      product.name,
-      product.shortName,
-      product.description,
-      product.price,
-      product.category,
-      product.image,
-      product.badge,
-      product.rating,
-      product.stock,
-      product.minimumStock,
-      product.sku,
-      product.calories,
-      Number(product.active),
-      now,
-      now,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        product.name,
+        product.shortName,
+        product.description,
+        product.price,
+        product.category,
+        product.image,
+        product.badge,
+        product.rating,
+        product.stock,
+        product.minimumStock,
+        product.sku,
+        product.calories,
+        Number(product.active),
+        now,
+        now,
+      ],
     )
   } catch (error) {
-    if (String(error.message).includes('UNIQUE')) {
+    if (String(error.message).includes('Duplicate entry')) {
       throw new ApiError(409, 'PRODUCT_CONFLICT', 'ID atau SKU produk sudah digunakan.')
     }
     throw error
@@ -190,38 +186,39 @@ export function createProduct(input) {
   return getProduct(id)
 }
 
-export function updateProduct(id, input) {
-  const existing = getProduct(id)
+export async function updateProduct(id, input) {
+  const existing = await getProduct(id)
   if (!existing) throw new ApiError(404, 'PRODUCT_NOT_FOUND', 'Produk tidak ditemukan.')
 
   const next = validatedProduct({ ...existing, ...input })
   const updatedAt = new Date().toISOString()
   try {
-    db.prepare(`
-      UPDATE products SET
+    await query(
+      `UPDATE products SET
         name = ?, short_name = ?, description = ?, price = ?, category = ?, image = ?,
         badge = ?, rating = ?, stock = ?, minimum_stock = ?, sku = ?, calories = ?,
         active = ?, updated_at = ?
-      WHERE id = ?
-    `).run(
-      next.name,
-      next.shortName,
-      next.description,
-      next.price,
-      next.category,
-      next.image,
-      next.badge,
-      next.rating,
-      next.stock,
-      next.minimumStock,
-      next.sku,
-      next.calories,
-      Number(next.active),
-      updatedAt,
-      id,
+      WHERE id = ?`,
+      [
+        next.name,
+        next.shortName,
+        next.description,
+        next.price,
+        next.category,
+        next.image,
+        next.badge,
+        next.rating,
+        next.stock,
+        next.minimumStock,
+        next.sku,
+        next.calories,
+        Number(next.active),
+        updatedAt,
+        id,
+      ],
     )
   } catch (error) {
-    if (String(error.message).includes('UNIQUE')) {
+    if (String(error.message).includes('Duplicate entry')) {
       throw new ApiError(409, 'PRODUCT_CONFLICT', 'SKU produk sudah digunakan.')
     }
     throw error
@@ -250,53 +247,53 @@ function itemProductFromRow(row) {
   })
 }
 
-function orderItems(orderId) {
-  return db
-    .prepare(`
-      SELECT
-        oi.*,
-        p.name AS catalog_name,
-        p.short_name AS catalog_short_name,
-        p.description,
-        p.price AS catalog_price,
-        p.category,
-        p.image,
-        p.badge,
-        p.rating,
-        p.stock,
-        p.minimum_stock,
-        p.sku,
-        p.calories,
-        p.active,
-        p.created_at AS product_created_at,
-        p.updated_at AS product_updated_at
-      FROM order_items oi
-      LEFT JOIN products p ON p.id = oi.product_id
-      WHERE oi.order_id = ?
-      ORDER BY oi.id
-    `)
-    .all(orderId)
-    .map((row) => ({
-      key: `${row.product_id}-${row.size}-${row.temperature}-${row.id}`,
-      product: itemProductFromRow(row),
-      quantity: row.quantity,
-      unitPrice: row.unit_price,
-      size: row.size,
-      temperature: row.temperature,
-      note: row.note ?? '',
-      lineTotal: row.line_total,
-    }))
+async function orderItems(orderId) {
+  const rows = await query(
+    `SELECT
+      oi.*,
+      p.name AS catalog_name,
+      p.short_name AS catalog_short_name,
+      p.description,
+      p.price AS catalog_price,
+      p.category,
+      p.image,
+      p.badge,
+      p.rating,
+      p.stock,
+      p.minimum_stock,
+      p.sku,
+      p.calories,
+      p.active,
+      p.created_at AS product_created_at,
+      p.updated_at AS product_updated_at
+    FROM order_items oi
+    LEFT JOIN products p ON p.id = oi.product_id
+    WHERE oi.order_id = ?
+    ORDER BY oi.id`,
+    [orderId],
+  )
+  return rows.map((row) => ({
+    key: `${row.product_id}-${row.size}-${row.temperature}-${row.id}`,
+    product: itemProductFromRow(row),
+    quantity: Number(row.quantity),
+    unitPrice: Number(row.unit_price),
+    size: row.size,
+    temperature: row.temperature,
+    note: row.note ?? '',
+    lineTotal: Number(row.line_total),
+  }))
 }
 
-function paymentForOrder(orderId) {
-  const payment = db
-    .prepare('SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1')
-    .get(orderId)
+async function paymentForOrder(orderId) {
+  const payment = await getOne(
+    'SELECT * FROM payments WHERE order_id = ? ORDER BY created_at DESC LIMIT 1',
+    [orderId],
+  )
   if (!payment) return null
   return {
     id: payment.id,
     method: payment.method,
-    amount: payment.amount,
+    amount: Number(payment.amount),
     status: payment.status,
     provider: payment.provider,
     reference: payment.external_reference,
@@ -306,11 +303,11 @@ function paymentForOrder(orderId) {
   }
 }
 
-function orderFromRow(row) {
+async function orderFromRow(row) {
   if (!row) return null
   return {
     code: row.code,
-    sequence: row.sequence,
+    sequence: Number(row.sequence),
     customerId: row.customer_id,
     customerName: row.customer_name,
     phone: row.phone,
@@ -320,21 +317,22 @@ function orderFromRow(row) {
     payment: row.payment_method,
     paymentStatus: row.payment_status,
     status: row.status,
-    subtotal: row.subtotal,
-    serviceFee: row.service_fee,
-    total: row.total,
+    subtotal: Number(row.subtotal),
+    serviceFee: Number(row.service_fee),
+    total: Number(row.total),
     note: row.note,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     paidAt: row.paid_at,
     completedAt: row.completed_at,
-    items: orderItems(row.id),
-    paymentDetails: paymentForOrder(row.id),
+    items: await orderItems(row.id),
+    paymentDetails: await paymentForOrder(row.id),
   }
 }
 
-export function getOrder(code) {
-  return orderFromRow(db.prepare('SELECT * FROM orders WHERE code = ?').get(code))
+export async function getOrder(code) {
+  const row = await getOne('SELECT * FROM orders WHERE code = ?', [code])
+  return orderFromRow(row)
 }
 
 function elapsedLabel(createdAt) {
@@ -369,10 +367,10 @@ export function toPosOrder(order) {
   }
 }
 
-export function listOrders({
+export async function listOrders({
   status,
   type,
-  query,
+  query: search,
   includeCompleted = true,
   customerId,
   limit = 100,
@@ -395,27 +393,30 @@ export function listOrders({
     conditions.push('customer_id = ?')
     parameters.push(customerId)
   }
-  if (query) {
+  if (search) {
     conditions.push('(LOWER(code) LIKE ? OR LOWER(customer_name) LIKE ?)')
-    const value = `%${String(query).toLowerCase()}%`
+    const value = `%${String(search).toLowerCase()}%`
     parameters.push(value, value)
   }
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
-  const rows = db
-    .prepare(`SELECT * FROM orders ${where} ORDER BY created_at DESC LIMIT ?`)
-    .all(...parameters, Number(limit))
-  return rows.map(orderFromRow)
+  const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100))
+  const rows = await query(
+    `SELECT * FROM orders ${where} ORDER BY created_at DESC LIMIT ${safeLimit}`,
+    parameters,
+  )
+  return Promise.all(rows.map(orderFromRow))
 }
 
-function validateOrderItems(items) {
+async function validateOrderItems(items) {
   if (!Array.isArray(items) || items.length === 0) {
     throw new ApiError(400, 'EMPTY_ORDER', 'Pesanan harus memiliki minimal satu item.')
   }
   if (items.length > 30) {
     throw new ApiError(400, 'TOO_MANY_ITEMS', 'Terlalu banyak jenis item dalam pesanan.')
   }
-  return items.map((item) => {
-    const product = getProduct(String(item.productId))
+  const result = []
+  for (const item of items) {
+    const product = await getProduct(String(item.productId))
     if (!product || !product.active) {
       throw new ApiError(
         404,
@@ -438,7 +439,7 @@ function validateOrderItems(items) {
     const size = item.size === 'Large' ? 'Large' : 'Regular'
     const temperature = item.temperature === 'Hot' ? 'Hot' : 'Ice'
     const unitPrice = product.price + (size === 'Large' ? 5000 : 0)
-    return {
+    result.push({
       product,
       quantity,
       size,
@@ -446,16 +447,18 @@ function validateOrderItems(items) {
       note: String(item.note ?? '').trim().slice(0, 160),
       unitPrice,
       lineTotal: unitPrice * quantity,
-    }
-  })
+    })
+  }
+  return result
 }
 
-function nextOrderIdentity() {
-  const row = db.prepare("SELECT value FROM sequences WHERE name = 'order'").get()
-  const sequence = Number(row?.value ?? 0) + 1
-  db.prepare(
-    "INSERT INTO sequences (name, value) VALUES ('order', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
-  ).run(sequence)
+async function nextOrderIdentity(conn) {
+  const [rows] = await conn.execute("SELECT `value` FROM sequences WHERE name = 'order' FOR UPDATE")
+  const sequence = Number(rows[0]?.value ?? 0) + 1
+  await conn.execute(
+    "INSERT INTO sequences (name, `value`) VALUES ('order', ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`)",
+    [sequence],
+  )
   const date = new Date()
   const month = String(date.getMonth() + 1).padStart(2, '0')
   const day = String(date.getDate()).padStart(2, '0')
@@ -465,7 +468,7 @@ function nextOrderIdentity() {
   }
 }
 
-export function createOrder(input) {
+export async function createOrder(input) {
   const customerName = String(input.customerName ?? '').trim()
   const phone = normalizePhone(input.phone)
   const orderType = input.orderType === 'takeaway' ? 'takeaway' : 'dine-in'
@@ -478,10 +481,11 @@ export function createOrder(input) {
     throw new ApiError(400, 'INVALID_PHONE', 'Nomor WhatsApp tidak valid.')
   }
 
-  return withTransaction(() => {
-    const items = validateOrderItems(input.items)
-    const customer = db.prepare('SELECT id FROM customers WHERE phone = ?').get(phone)
-    const identity = nextOrderIdentity()
+  const code = await withTransaction(async (conn) => {
+    const items = await validateOrderItems(input.items)
+    const [custRows] = await conn.execute('SELECT id FROM customers WHERE phone = ?', [phone])
+    const customer = custRows[0]
+    const identity = await nextOrderIdentity(conn)
     const now = new Date().toISOString()
     const subtotal = items.reduce((total, item) => total + item.lineTotal, 0)
     const serviceFee = orderType === 'dine-in' ? 3000 : 0
@@ -490,146 +494,142 @@ export function createOrder(input) {
       orderType === 'dine-in' ? String(input.tableNumber ?? '07').padStart(2, '0') : null
 
     if (tableNumber) {
-      const table = db
-        .prepare('SELECT * FROM cafe_tables WHERE number = ? AND active = 1')
-        .get(tableNumber)
-      if (!table) throw new ApiError(404, 'TABLE_NOT_FOUND', 'Meja tidak ditemukan.')
+      const [tableRows] = await conn.execute(
+        'SELECT * FROM cafe_tables WHERE number = ? AND active = 1',
+        [tableNumber],
+      )
+      if (!tableRows[0]) throw new ApiError(404, 'TABLE_NOT_FOUND', 'Meja tidak ditemukan.')
     }
 
-    const result = db.prepare(`
-      INSERT INTO orders (
+    const [result] = await conn.execute(
+      `INSERT INTO orders (
         code, sequence, customer_id, customer_name, phone, order_type, table_number,
         payment_method, payment_status, status, subtotal, service_fee, total, note,
         loyalty_awarded, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'new', ?, ?, ?, ?, 0, ?, ?)
-    `).run(
-      identity.code,
-      identity.sequence,
-      customer?.id ?? null,
-      customerName,
-      phone,
-      orderType,
-      tableNumber,
-      paymentMethod,
-      subtotal,
-      serviceFee,
-      total,
-      String(input.note ?? '').trim().slice(0, 160) || null,
-      now,
-      now,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'new', ?, ?, ?, ?, 0, ?, ?)`,
+      [
+        identity.code,
+        identity.sequence,
+        customer?.id ?? null,
+        customerName,
+        phone,
+        orderType,
+        tableNumber,
+        paymentMethod,
+        subtotal,
+        serviceFee,
+        total,
+        String(input.note ?? '').trim().slice(0, 160) || null,
+        now,
+        now,
+      ],
     )
-    const orderId = Number(result.lastInsertRowid)
-
-    const insertItem = db.prepare(`
-      INSERT INTO order_items (
-        order_id, product_id, product_name, short_name, quantity, size,
-        temperature, note, unit_price, line_total
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    const updateStock = db.prepare(
-      'UPDATE products SET stock = ?, updated_at = ? WHERE id = ?',
-    )
-    const insertMovement = db.prepare(`
-      INSERT INTO stock_movements (
-        product_id, quantity, stock_before, stock_after, reason, order_id, created_at
-      ) VALUES (?, ?, ?, ?, 'Pesanan baru', ?, ?)
-    `)
+    const orderId = Number(result.insertId)
 
     for (const item of items) {
-      insertItem.run(
-        orderId,
-        item.product.id,
-        item.product.name,
-        item.product.shortName,
-        item.quantity,
-        item.size,
-        item.temperature,
-        item.note || null,
-        item.unitPrice,
-        item.lineTotal,
+      await conn.execute(
+        `INSERT INTO order_items (
+          order_id, product_id, product_name, short_name, quantity, size,
+          temperature, note, unit_price, line_total
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          orderId,
+          item.product.id,
+          item.product.name,
+          item.product.shortName,
+          item.quantity,
+          item.size,
+          item.temperature,
+          item.note || null,
+          item.unitPrice,
+          item.lineTotal,
+        ],
       )
       const nextStock = item.product.stock - item.quantity
-      updateStock.run(nextStock, now, item.product.id)
-      insertMovement.run(
-        item.product.id,
-        -item.quantity,
-        item.product.stock,
+      await conn.execute('UPDATE products SET stock = ?, updated_at = ? WHERE id = ?', [
         nextStock,
-        orderId,
         now,
+        item.product.id,
+      ])
+      await conn.execute(
+        `INSERT INTO stock_movements (
+          product_id, quantity, stock_before, stock_after, reason, order_id, created_at
+        ) VALUES (?, ?, ?, ?, 'Pesanan baru', ?, ?)`,
+        [item.product.id, -item.quantity, item.product.stock, nextStock, orderId, now],
       )
     }
 
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString()
-    db.prepare(`
-      INSERT INTO payments (
+    await conn.execute(
+      `INSERT INTO payments (
         id, order_id, method, amount, status, provider, external_reference,
         expires_at, created_at
-      ) VALUES (?, ?, ?, ?, 'pending', 'prototype', ?, ?, ?)
-    `).run(
-      `pay-${randomUUID()}`,
-      orderId,
-      paymentMethod,
-      total,
-      identity.code,
-      expiresAt,
-      now,
+      ) VALUES (?, ?, ?, ?, 'pending', 'prototype', ?, ?, ?)`,
+      [`pay-${randomUUID()}`, orderId, paymentMethod, total, identity.code, expiresAt, now],
     )
 
     if (tableNumber) {
-      db.prepare(
+      await conn.execute(
         "UPDATE cafe_tables SET status = 'occupied', updated_at = ? WHERE number = ?",
-      ).run(now, tableNumber)
+        [now, tableNumber],
+      )
     }
 
-    return getOrder(identity.code)
+    return identity.code
   })
+
+  return getOrder(code)
 }
 
-function awardLoyalty(orderRow, now) {
+async function awardLoyalty(conn, orderRow, now) {
   if (!orderRow.customer_id || orderRow.loyalty_awarded) return
-  const points = Math.floor(orderRow.total / 1000)
-  db.prepare(`
-    UPDATE customers
-    SET points = points + ?, visits = visits + 1,
-        loyalty_stamps = CASE WHEN loyalty_stamps >= 7 THEN 0 ELSE loyalty_stamps + 1 END,
-        updated_at = ?
-    WHERE id = ?
-  `).run(points, now, orderRow.customer_id)
-  db.prepare('UPDATE orders SET loyalty_awarded = 1 WHERE id = ?').run(orderRow.id)
+  const points = Math.floor(Number(orderRow.total) / 1000)
+  await conn.execute(
+    `UPDATE customers
+     SET points = points + ?, visits = visits + 1,
+         loyalty_stamps = CASE WHEN loyalty_stamps >= 7 THEN 0 ELSE loyalty_stamps + 1 END,
+         updated_at = ?
+     WHERE id = ?`,
+    [points, now, orderRow.customer_id],
+  )
+  await conn.execute('UPDATE orders SET loyalty_awarded = 1 WHERE id = ?', [orderRow.id])
 }
 
-function markOrderPaid(orderRow, now) {
+async function markOrderPaid(conn, orderRow, now) {
   if (orderRow.payment_status === 'paid') return
-  db.prepare(`
-    UPDATE orders
-    SET payment_status = 'paid', paid_at = ?, updated_at = ?
-    WHERE id = ?
-  `).run(now, now, orderRow.id)
-  db.prepare(`
-    UPDATE payments
-    SET status = 'paid', paid_at = ?
-    WHERE order_id = ?
-  `).run(now, orderRow.id)
-  awardLoyalty(orderRow, now)
+  await conn.execute(
+    `UPDATE orders
+     SET payment_status = 'paid', paid_at = ?, updated_at = ?
+     WHERE id = ?`,
+    [now, now, orderRow.id],
+  )
+  await conn.execute(
+    `UPDATE payments
+     SET status = 'paid', paid_at = ?
+     WHERE order_id = ?`,
+    [now, orderRow.id],
+  )
+  await awardLoyalty(conn, orderRow, now)
 }
 
-export function confirmPayment(code) {
-  return withTransaction(() => {
-    const row = db.prepare('SELECT * FROM orders WHERE code = ?').get(code)
+export async function confirmPayment(code) {
+  await withTransaction(async (conn) => {
+    const [rows] = await conn.execute('SELECT * FROM orders WHERE code = ?', [code])
+    const row = rows[0]
     if (!row) throw new ApiError(404, 'ORDER_NOT_FOUND', 'Pesanan tidak ditemukan.')
     if (row.status === 'cancelled') {
       throw new ApiError(409, 'ORDER_CANCELLED', 'Pesanan sudah dibatalkan.')
     }
     const now = new Date().toISOString()
-    markOrderPaid(row, now)
-    return getOrder(code)
+    await markOrderPaid(conn, row, now)
   })
+  return getOrder(code)
 }
 
-export function advanceOrder(code) {
-  return withTransaction(() => {
-    const row = db.prepare('SELECT * FROM orders WHERE code = ?').get(code)
+export async function advanceOrder(code) {
+  await withTransaction(async (conn) => {
+    const [rows] = await conn.execute('SELECT * FROM orders WHERE code = ?', [code])
+    const row = rows[0]
     if (!row) throw new ApiError(404, 'ORDER_NOT_FOUND', 'Pesanan tidak ditemukan.')
     const now = new Date().toISOString()
 
@@ -637,8 +637,8 @@ export function advanceOrder(code) {
       if (row.payment_method !== 'cash') {
         throw new ApiError(409, 'PAYMENT_REQUIRED', 'Pembayaran belum dikonfirmasi.')
       }
-      markOrderPaid(row, now)
-      return getOrder(code)
+      await markOrderPaid(conn, row, now)
+      return
     }
 
     const nextStatus = {
@@ -650,80 +650,75 @@ export function advanceOrder(code) {
       throw new ApiError(409, 'INVALID_ORDER_STATE', 'Status pesanan tidak dapat dilanjutkan.')
     }
 
-    db.prepare(`
-      UPDATE orders
-      SET status = ?, updated_at = ?, completed_at = ?
-      WHERE id = ?
-    `).run(nextStatus, now, nextStatus === 'completed' ? now : null, row.id)
+    await conn.execute(
+      `UPDATE orders
+       SET status = ?, updated_at = ?, completed_at = ?
+       WHERE id = ?`,
+      [nextStatus, now, nextStatus === 'completed' ? now : null, row.id],
+    )
 
     if (nextStatus === 'completed' && row.table_number) {
-      const otherActiveOrders = db
-        .prepare(`
-          SELECT COUNT(*) AS count
-          FROM orders
-          WHERE table_number = ?
-            AND id != ?
-            AND status IN ('new', 'processing', 'ready')
-        `)
-        .get(row.table_number, row.id).count
-      db.prepare(
+      const [activeRows] = await conn.execute(
+        `SELECT COUNT(*) AS count
+         FROM orders
+         WHERE table_number = ?
+           AND id != ?
+           AND status IN ('new', 'processing', 'ready')`,
+        [row.table_number, row.id],
+      )
+      const otherActiveOrders = Number(activeRows[0]?.count ?? 0)
+      await conn.execute(
         'UPDATE cafe_tables SET status = ?, updated_at = ? WHERE number = ?',
-      ).run(otherActiveOrders > 0 ? 'occupied' : 'available', now, row.table_number)
+        [otherActiveOrders > 0 ? 'occupied' : 'available', now, row.table_number],
+      )
     }
-
-    return getOrder(code)
   })
+  return getOrder(code)
 }
 
-export function adjustStock(productId, quantity, reason = 'Penyesuaian manual') {
+export async function adjustStock(productId, quantity, reason = 'Penyesuaian manual') {
   const delta = Number(quantity)
   if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > 10000) {
     throw new ApiError(400, 'INVALID_ADJUSTMENT', 'Jumlah penyesuaian stok tidak valid.')
   }
 
-  return withTransaction(() => {
-    const product = getProduct(productId)
+  await withTransaction(async (conn) => {
+    const product = await getProduct(productId)
     if (!product) throw new ApiError(404, 'PRODUCT_NOT_FOUND', 'Produk tidak ditemukan.')
     const nextStock = Math.max(0, product.stock + delta)
     const appliedDelta = nextStock - product.stock
     const now = new Date().toISOString()
-    db.prepare('UPDATE products SET stock = ?, updated_at = ? WHERE id = ?').run(
+    await conn.execute('UPDATE products SET stock = ?, updated_at = ? WHERE id = ?', [
       nextStock,
       now,
       productId,
-    )
-    db.prepare(`
-      INSERT INTO stock_movements (
+    ])
+    await conn.execute(
+      `INSERT INTO stock_movements (
         product_id, quantity, stock_before, stock_after, reason, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?)
-    `).run(
-      productId,
-      appliedDelta,
-      product.stock,
-      nextStock,
-      String(reason).slice(0, 120),
-      now,
+      ) VALUES (?, ?, ?, ?, ?, ?)`,
+      [productId, appliedDelta, product.stock, nextStock, String(reason).slice(0, 120), now],
     )
-    return getProduct(productId)
   })
+  return getProduct(productId)
 }
 
-function customerFromRow(row) {
+async function customerFromRow(row) {
   if (!row) return null
   const favoriteProduct = row.favorite_product_id
-    ? getProduct(row.favorite_product_id)
+    ? await getProduct(row.favorite_product_id)
     : null
-  const monthlyCups =
-    db
-      .prepare(`
-        SELECT COALESCE(SUM(oi.quantity), 0) AS total
-        FROM orders o
-        JOIN order_items oi ON oi.order_id = o.id
-        WHERE o.customer_id = ?
-          AND o.payment_status = 'paid'
-          AND strftime('%Y-%m', o.created_at) = strftime('%Y-%m', 'now', 'localtime')
-      `)
-      .get(row.id).total ?? 0
+  const currentMonth = new Date().toISOString().slice(0, 7)
+  const cupsRow = await getOne(
+    `SELECT COALESCE(SUM(oi.quantity), 0) AS total
+     FROM orders o
+     JOIN order_items oi ON oi.order_id = o.id
+     WHERE o.customer_id = ?
+       AND o.payment_status = 'paid'
+       AND LEFT(o.created_at, 7) = ?`,
+    [row.id, currentMonth],
+  )
+  const monthlyCups = Number(cupsRow?.total ?? 0)
 
   return {
     id: row.id,
@@ -731,8 +726,8 @@ function customerFromRow(row) {
     phone: row.phone,
     email: row.email,
     memberSince: row.member_since,
-    points: row.points,
-    visits: row.visits,
+    points: Number(row.points),
+    visits: Number(row.visits),
     monthlyCups,
     favoriteProduct,
     notifications: {
@@ -740,19 +735,20 @@ function customerFromRow(row) {
       promos: bool(row.promo_notifications),
     },
     loyalty: {
-      stamps: row.loyalty_stamps,
+      stamps: Number(row.loyalty_stamps),
       goal: 8,
-      remaining: Math.max(0, 8 - row.loyalty_stamps),
+      remaining: Math.max(0, 8 - Number(row.loyalty_stamps)),
     },
   }
 }
 
-export function getProfile(id = 'cust-001') {
-  return customerFromRow(db.prepare('SELECT * FROM customers WHERE id = ?').get(id))
+export async function getProfile(id = 'cust-001') {
+  const row = await getOne('SELECT * FROM customers WHERE id = ?', [id])
+  return customerFromRow(row)
 }
 
-export function updateProfile(id = 'cust-001', input) {
-  const existing = db.prepare('SELECT * FROM customers WHERE id = ?').get(id)
+export async function updateProfile(id = 'cust-001', input) {
+  const existing = await getOne('SELECT * FROM customers WHERE id = ?', [id])
   if (!existing) throw new ApiError(404, 'PROFILE_NOT_FOUND', 'Profil tidak ditemukan.')
 
   const name = String(input.name ?? existing.name).trim()
@@ -763,26 +759,27 @@ export function updateProfile(id = 'cust-001', input) {
   if (!email.includes('@')) throw new ApiError(400, 'INVALID_EMAIL', 'Email tidak valid.')
 
   try {
-    db.prepare(`
-      UPDATE customers
-      SET name = ?, phone = ?, email = ?, order_notifications = ?,
-          promo_notifications = ?, updated_at = ?
-      WHERE id = ?
-    `).run(
-      name,
-      phone,
-      email,
-      input.orderNotifications === undefined
-        ? existing.order_notifications
-        : Number(Boolean(input.orderNotifications)),
-      input.promoNotifications === undefined
-        ? existing.promo_notifications
-        : Number(Boolean(input.promoNotifications)),
-      new Date().toISOString(),
-      id,
+    await query(
+      `UPDATE customers
+       SET name = ?, phone = ?, email = ?, order_notifications = ?,
+           promo_notifications = ?, updated_at = ?
+       WHERE id = ?`,
+      [
+        name,
+        phone,
+        email,
+        input.orderNotifications === undefined
+          ? existing.order_notifications
+          : Number(Boolean(input.orderNotifications)),
+        input.promoNotifications === undefined
+          ? existing.promo_notifications
+          : Number(Boolean(input.promoNotifications)),
+        new Date().toISOString(),
+        id,
+      ],
     )
   } catch (error) {
-    if (String(error.message).includes('UNIQUE')) {
+    if (String(error.message).includes('Duplicate entry')) {
       throw new ApiError(409, 'PROFILE_CONFLICT', 'Email atau nomor sudah digunakan.')
     }
     throw error
@@ -790,64 +787,56 @@ export function updateProfile(id = 'cust-001', input) {
   return getProfile(id)
 }
 
-export function profileOrders(id = 'cust-001') {
+export async function profileOrders(id = 'cust-001') {
   return listOrders({ customerId: id, limit: 50 })
 }
 
-export function listTables() {
-  return db
-    .prepare('SELECT * FROM cafe_tables WHERE active = 1 ORDER BY number')
-    .all()
-    .map((table) => ({
-      id: table.id,
-      number: table.number,
-      qrCode: table.qr_code,
-      status: table.status,
-      occupied: table.status === 'occupied',
-      active: bool(table.active),
-    }))
+export async function listTables() {
+  const rows = await query('SELECT * FROM cafe_tables WHERE active = 1 ORDER BY number')
+  return rows.map((table) => ({
+    id: table.id,
+    number: table.number,
+    qrCode: table.qr_code,
+    status: table.status,
+    occupied: table.status === 'occupied',
+    active: bool(table.active),
+  }))
 }
 
-export function createTable(input) {
-  const highest = db
-    .prepare('SELECT MAX(CAST(number AS INTEGER)) AS highest FROM cafe_tables')
-    .get().highest
-  const number = String(input.number ?? Number(highest ?? 0) + 1).padStart(2, '0')
+export async function createTable(input) {
+  const highestRow = await getOne(
+    'SELECT MAX(CAST(number AS UNSIGNED)) AS highest FROM cafe_tables',
+  )
+  const number = String(input.number ?? Number(highestRow?.highest ?? 0) + 1).padStart(2, '0')
   const now = new Date().toISOString()
   try {
-    db.prepare(`
-      INSERT INTO cafe_tables (id, number, qr_code, status, active, created_at, updated_at)
-      VALUES (?, ?, ?, 'available', 1, ?, ?)
-    `).run(
-      `table-${number}`,
-      number,
-      `kopilaju://table/${number}`,
-      now,
-      now,
+    await query(
+      `INSERT INTO cafe_tables (id, number, qr_code, status, active, created_at, updated_at)
+       VALUES (?, ?, ?, 'available', 1, ?, ?)`,
+      [`table-${number}`, number, `kopilaju://table/${number}`, now, now],
     )
   } catch (error) {
-    if (String(error.message).includes('UNIQUE')) {
+    if (String(error.message).includes('Duplicate entry')) {
       throw new ApiError(409, 'TABLE_EXISTS', 'Nomor meja sudah tersedia.')
     }
     throw error
   }
-  return listTables().find((table) => table.number === number)
+  const tables = await listTables()
+  return tables.find((table) => table.number === number)
 }
 
-export function listStaff() {
-  return db
-    .prepare('SELECT * FROM staff ORDER BY active DESC, name')
-    .all()
-    .map((member) => ({
-      id: member.id,
-      name: member.name,
-      role: member.role,
-      email: member.email,
-      active: bool(member.active),
-    }))
+export async function listStaff() {
+  const rows = await query('SELECT * FROM staff ORDER BY active DESC, name')
+  return rows.map((member) => ({
+    id: member.id,
+    name: member.name,
+    role: member.role,
+    email: member.email,
+    active: bool(member.active),
+  }))
 }
 
-export function createStaff(input) {
+export async function createStaff(input) {
   const name = String(input.name ?? '').trim()
   const email = String(input.email ?? '').trim().toLowerCase()
   if (name.length < 2 || !email.includes('@')) {
@@ -856,36 +845,29 @@ export function createStaff(input) {
   const now = new Date().toISOString()
   const id = `staff-${randomUUID()}`
   try {
-    db.prepare(`
-      INSERT INTO staff (id, name, role, email, active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 1, ?, ?)
-    `).run(id, name, input.role ?? 'Kasir', email, now, now)
+    await query(
+      `INSERT INTO staff (id, name, role, email, active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, ?, ?)`,
+      [id, name, input.role ?? 'Kasir', email, now, now],
+    )
   } catch (error) {
-    if (String(error.message).includes('UNIQUE')) {
+    if (String(error.message).includes('Duplicate entry')) {
       throw new ApiError(409, 'STAFF_EXISTS', 'Email pengguna sudah terdaftar.')
     }
     throw error
   }
-  return listStaff().find((member) => member.id === id)
+  const staffList = await listStaff()
+  return staffList.find((member) => member.id === id)
 }
 
-export function getSettings() {
-  return Object.fromEntries(
-    db
-      .prepare('SELECT key, value FROM settings ORDER BY key')
-      .all()
-      .map((row) => [row.key, JSON.parse(row.value)]),
-  )
+export async function getSettings() {
+  const rows = await query('SELECT `key`, `value` FROM settings ORDER BY `key`')
+  return Object.fromEntries(rows.map((row) => [row.key, JSON.parse(row.value)]))
 }
 
-export function updateSettings(input) {
+export async function updateSettings(input) {
   const now = new Date().toISOString()
-  const statement = db.prepare(`
-    INSERT INTO settings (key, value, updated_at)
-    VALUES (?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-  `)
-  withTransaction(() => {
+  await withTransaction(async (conn) => {
     for (const [key, value] of Object.entries(input)) {
       if (
         [
@@ -898,7 +880,12 @@ export function updateSettings(input) {
           'dailySalesTarget',
         ].includes(key)
       ) {
-        statement.run(key, JSON.stringify(value), now)
+        await conn.execute(
+          `INSERT INTO settings (\`key\`, \`value\`, updated_at)
+           VALUES (?, ?, ?)
+           ON DUPLICATE KEY UPDATE \`value\` = VALUES(\`value\`), updated_at = VALUES(updated_at)`,
+          [key, JSON.stringify(value), now],
+        )
       }
     }
   })
@@ -910,82 +897,95 @@ function percentChange(current, previous) {
   return Math.round(((current - previous) / previous) * 1000) / 10
 }
 
-function daySummary(offset = 0) {
-  const modifier = offset === 0 ? '' : `, '-${offset} day'`
-  return db
-    .prepare(`
-      SELECT
-        COALESCE(SUM(total), 0) AS revenue,
-        COUNT(*) AS transactions
-      FROM orders
-      WHERE payment_status = 'paid'
-        AND date(created_at, 'localtime') = date('now'${modifier}, 'localtime')
-    `)
-    .get()
+function isoDateDaysAgo(daysAgo = 0) {
+  const d = new Date()
+  d.setDate(d.getDate() - daysAgo)
+  return d.toISOString().slice(0, 10)
 }
 
-export function getDashboard() {
-  const today = daySummary(0)
-  const yesterday = daySummary(1)
-  const productsSold =
-    db
-      .prepare(`
-        SELECT COALESCE(SUM(oi.quantity), 0) AS total
-        FROM orders o
-        JOIN order_items oi ON oi.order_id = o.id
-        WHERE o.payment_status = 'paid'
-          AND date(o.created_at, 'localtime') = date('now', 'localtime')
-      `)
-      .get().total ?? 0
-  const yesterdayProducts =
-    db
-      .prepare(`
-        SELECT COALESCE(SUM(oi.quantity), 0) AS total
-        FROM orders o
-        JOIN order_items oi ON oi.order_id = o.id
-        WHERE o.payment_status = 'paid'
-          AND date(o.created_at, 'localtime') = date('now', '-1 day', 'localtime')
-      `)
-      .get().total ?? 0
-  const weekly = db
-    .prepare(`
-      WITH RECURSIVE days(day) AS (
-        VALUES(6)
-        UNION ALL SELECT day - 1 FROM days WHERE day > 0
-      )
-      SELECT
-        date('now', '-' || day || ' day', 'localtime') AS date,
-        COALESCE(SUM(o.total), 0) AS revenue,
-        COUNT(o.id) AS transactions
-      FROM days
-      LEFT JOIN orders o
-        ON date(o.created_at, 'localtime') = date('now', '-' || day || ' day', 'localtime')
-        AND o.payment_status = 'paid'
-      GROUP BY day
-      ORDER BY date
-    `)
-    .all()
-  const bestSellers = db
-    .prepare(`
-      SELECT
-        oi.product_id AS productId,
-        oi.product_name AS name,
-        SUM(oi.quantity) AS quantity,
-        SUM(oi.line_total) AS revenue
-      FROM orders o
-      JOIN order_items oi ON oi.order_id = o.id
-      WHERE o.payment_status = 'paid'
-        AND date(o.created_at, 'localtime') = date('now', 'localtime')
-      GROUP BY oi.product_id, oi.product_name
-      ORDER BY revenue DESC
-      LIMIT 5
-    `)
-    .all()
-  const recentOrders = listOrders({ limit: 6 })
-  const lowStock = listProducts({ includeInactive: false })
+async function daySummary(offset = 0) {
+  const targetDate = isoDateDaysAgo(offset)
+  const row = await getOne(
+    `SELECT
+      COALESCE(SUM(total), 0) AS revenue,
+      COUNT(*) AS transactions
+    FROM orders
+    WHERE payment_status = 'paid'
+      AND LEFT(created_at, 10) = ?`,
+    [targetDate],
+  )
+  return {
+    revenue: Number(row?.revenue ?? 0),
+    transactions: Number(row?.transactions ?? 0),
+  }
+}
+
+export async function getDashboard() {
+  const today = await daySummary(0)
+  const yesterday = await daySummary(1)
+  const todayStr = isoDateDaysAgo(0)
+  const yesterdayStr = isoDateDaysAgo(1)
+
+  const todayProdRow = await getOne(
+    `SELECT COALESCE(SUM(oi.quantity), 0) AS total
+     FROM orders o
+     JOIN order_items oi ON oi.order_id = o.id
+     WHERE o.payment_status = 'paid' AND LEFT(o.created_at, 10) = ?`,
+    [todayStr],
+  )
+  const productsSold = Number(todayProdRow?.total ?? 0)
+
+  const yestProdRow = await getOne(
+    `SELECT COALESCE(SUM(oi.quantity), 0) AS total
+     FROM orders o
+     JOIN order_items oi ON oi.order_id = o.id
+     WHERE o.payment_status = 'paid' AND LEFT(o.created_at, 10) = ?`,
+    [yesterdayStr],
+  )
+  const yesterdayProducts = Number(yestProdRow?.total ?? 0)
+
+  const weekly = []
+  for (let day = 6; day >= 0; day -= 1) {
+    const dateStr = isoDateDaysAgo(day)
+    const row = await getOne(
+      `SELECT COALESCE(SUM(total), 0) AS revenue, COUNT(id) AS transactions
+       FROM orders
+       WHERE LEFT(created_at, 10) = ? AND payment_status = 'paid'`,
+      [dateStr],
+    )
+    weekly.push({
+      date: dateStr,
+      revenue: Number(row?.revenue ?? 0),
+      transactions: Number(row?.transactions ?? 0),
+    })
+  }
+
+  const bestSellersRows = await query(
+    `SELECT
+      oi.product_id AS productId,
+      oi.product_name AS name,
+      SUM(oi.quantity) AS quantity,
+      SUM(oi.line_total) AS revenue
+    FROM orders o
+    JOIN order_items oi ON oi.order_id = o.id
+    WHERE o.payment_status = 'paid' AND LEFT(o.created_at, 10) = ?
+    GROUP BY oi.product_id, oi.product_name
+    ORDER BY revenue DESC
+    LIMIT 5`,
+    [todayStr],
+  )
+  const bestSellers = bestSellersRows.map((r) => ({
+    ...r,
+    quantity: Number(r.quantity),
+    revenue: Number(r.revenue),
+  }))
+
+  const recentOrders = await listOrders({ limit: 6 })
+  const allProducts = await listProducts({ includeInactive: false })
+  const lowStock = allProducts
     .filter((product) => product.stock <= product.minimumStock)
     .slice(0, 5)
-  const settings = getSettings()
+  const settings = await getSettings()
   const target = Number(settings.dailySalesTarget ?? 3000000)
 
   return {
@@ -1016,65 +1016,77 @@ export function getDashboard() {
   }
 }
 
-export function getReport(period = 'month') {
-  const dateCondition =
-    period === 'day'
-      ? "date(o.created_at, 'localtime') = date('now', 'localtime')"
-      : period === 'week'
-        ? "date(o.created_at, 'localtime') >= date('now', '-6 day', 'localtime')"
-        : "strftime('%Y-%m', o.created_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime')"
+export async function getReport(period = 'month') {
+  let dateCondition = 'LEFT(o.created_at, 7) = ?'
+  let dateParam = new Date().toISOString().slice(0, 7)
 
-  const summary = db
-    .prepare(`
-      SELECT
-        COALESCE(SUM(o.total), 0) AS grossRevenue,
-        COUNT(o.id) AS completedTransactions,
-        COALESCE(SUM(CASE WHEN o.payment_method = 'qris' THEN o.total ELSE 0 END), 0) AS qrisRevenue
-      FROM orders o
-      WHERE o.payment_status = 'paid' AND ${dateCondition}
-    `)
-    .get()
-  const productsSold =
-    db
-      .prepare(`
-        SELECT COALESCE(SUM(oi.quantity), 0) AS total
-        FROM orders o
-        JOIN order_items oi ON oi.order_id = o.id
-        WHERE o.payment_status = 'paid' AND ${dateCondition}
-      `)
-      .get().total ?? 0
-  const categories = db
-    .prepare(`
-      SELECT p.category AS label, SUM(oi.line_total) AS revenue
-      FROM orders o
-      JOIN order_items oi ON oi.order_id = o.id
-      JOIN products p ON p.id = oi.product_id
-      WHERE o.payment_status = 'paid' AND ${dateCondition}
-      GROUP BY p.category
-      ORDER BY revenue DESC
-    `)
-    .all()
-  const bestSeller = db
-    .prepare(`
-      SELECT oi.product_name AS name, SUM(oi.quantity) AS quantity
-      FROM orders o
-      JOIN order_items oi ON oi.order_id = o.id
-      WHERE o.payment_status = 'paid' AND ${dateCondition}
-      GROUP BY oi.product_id, oi.product_name
-      ORDER BY quantity DESC
-      LIMIT 1
-    `)
-    .get()
-  const peakHour = db
-    .prepare(`
-      SELECT strftime('%H', o.created_at, 'localtime') AS hour, COUNT(*) AS total
-      FROM orders o
-      WHERE o.payment_status = 'paid' AND ${dateCondition}
-      GROUP BY hour
-      ORDER BY total DESC
-      LIMIT 1
-    `)
-    .get()
+  if (period === 'day') {
+    dateCondition = 'LEFT(o.created_at, 10) = ?'
+    dateParam = isoDateDaysAgo(0)
+  } else if (period === 'week') {
+    dateCondition = 'LEFT(o.created_at, 10) >= ?'
+    dateParam = isoDateDaysAgo(6)
+  }
+
+  const summaryRow = await getOne(
+    `SELECT
+      COALESCE(SUM(o.total), 0) AS grossRevenue,
+      COUNT(o.id) AS completedTransactions,
+      COALESCE(SUM(CASE WHEN o.payment_method = 'qris' THEN o.total ELSE 0 END), 0) AS qrisRevenue
+    FROM orders o
+    WHERE o.payment_status = 'paid' AND ${dateCondition}`,
+    [dateParam],
+  )
+  const summary = {
+    grossRevenue: Number(summaryRow?.grossRevenue ?? 0),
+    completedTransactions: Number(summaryRow?.completedTransactions ?? 0),
+    qrisRevenue: Number(summaryRow?.qrisRevenue ?? 0),
+  }
+
+  const prodRow = await getOne(
+    `SELECT COALESCE(SUM(oi.quantity), 0) AS total
+     FROM orders o
+     JOIN order_items oi ON oi.order_id = o.id
+     WHERE o.payment_status = 'paid' AND ${dateCondition}`,
+    [dateParam],
+  )
+  const productsSold = Number(prodRow?.total ?? 0)
+
+  const categoryRows = await query(
+    `SELECT p.category AS label, SUM(oi.line_total) AS revenue
+     FROM orders o
+     JOIN order_items oi ON oi.order_id = o.id
+     JOIN products p ON p.id = oi.product_id
+     WHERE o.payment_status = 'paid' AND ${dateCondition}
+     GROUP BY p.category
+     ORDER BY revenue DESC`,
+    [dateParam],
+  )
+  const categories = categoryRows.map((c) => ({
+    label: c.label,
+    revenue: Number(c.revenue),
+  }))
+
+  const bestSeller = await getOne(
+    `SELECT oi.product_name AS name, SUM(oi.quantity) AS quantity
+     FROM orders o
+     JOIN order_items oi ON oi.order_id = o.id
+     WHERE o.payment_status = 'paid' AND ${dateCondition}
+     GROUP BY oi.product_id, oi.product_name
+     ORDER BY quantity DESC
+     LIMIT 1`,
+    [dateParam],
+  )
+
+  const peakHour = await getOne(
+    `SELECT SUBSTRING(o.created_at, 12, 2) AS hour, COUNT(*) AS total
+     FROM orders o
+     WHERE o.payment_status = 'paid' AND ${dateCondition}
+     GROUP BY hour
+     ORDER BY total DESC
+     LIMIT 1`,
+    [dateParam],
+  )
 
   return {
     period,
@@ -1082,9 +1094,11 @@ export function getReport(period = 'month') {
     summary: { ...summary, productsSold },
     categories,
     insights: {
-      peakHour: peakHour ? `${peakHour.hour}.00—${String(Number(peakHour.hour) + 1).padStart(2, '0')}.00` : '—',
+      peakHour: peakHour
+        ? `${peakHour.hour}.00—${String(Number(peakHour.hour) + 1).padStart(2, '0')}.00`
+        : '—',
       bestSeller: bestSeller?.name ?? '—',
-      bestSellerQuantity: bestSeller?.quantity ?? 0,
+      bestSellerQuantity: Number(bestSeller?.quantity ?? 0),
       qrisShare: summary.grossRevenue
         ? Math.round((summary.qrisRevenue / summary.grossRevenue) * 1000) / 10
         : 0,
@@ -1092,8 +1106,8 @@ export function getReport(period = 'month') {
   }
 }
 
-export function reportCsv(period = 'month') {
-  const report = getReport(period)
+export async function reportCsv(period = 'month') {
+  const report = await getReport(period)
   const rows = [
     ['Metrik', 'Nilai'],
     ['Pendapatan kotor', report.summary.grossRevenue],
